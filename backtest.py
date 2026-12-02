@@ -7,7 +7,7 @@ ENDPOINTS = [
     "https://data-api.binance.vision",
     "https://api.binance.us",
 ]
-SYMBOLS = ["BTCUSDT", "ETHUSDT", "XRPUSDT", "SOLUSDT", "ZECUSDT", "HYPEUSDT", "TRXUSDT", "BNBUSDT", "WBTCUSDT", "PAXGUSDT", "ADAUSDT", "SUIUSDT", "AVAXUSDT", "NEARUSDT", "UNIUSDT", "DOGEUSDT", "LTCUSDT", "PEPEUSDT", "LINKUSDT", "DOTUSDT", "BCHUSDT", "HBARUSDT", "XLMUSDT", "AAVEUSDT", "ICPUSDT", "SHIBUSDT", "INJUSDT", "NEXOUSDT", "WLDUSDT", "FETUSDT", "FILUSDT", "STXUSDT"]
+SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"]
 
 FAST, SLOW = 5, 800
 ATR_LEN = 14
@@ -15,6 +15,10 @@ STOP_ATR, TARGET_ATR = 2, 10
 FEE = 0.001            # 0.1% per side
 WARMUP = 3000          # candles used only to prepare the 800 EMA
 HOUR = 3600 * 1000
+
+STEP = 0.20            # size increase after each loss
+START_EQUITY = 100.0
+MAX_MULT = None        # set e.g. to 3 to cap the size at 3x
 
 
 def get_json(path):
@@ -125,6 +129,28 @@ def stats(trades):
     return n, wins / n * 100, total / n, total, pf, dd
 
 
+def sizing_sim(trades, step):
+    equity, mult = START_EQUITY, 1.0
+    peak, max_dd, max_mult, streak, max_streak = equity, 0.0, 1.0, 0, 0
+    for tr in trades:
+        net = tr[4] / 100                  # return on the position, after fees
+        equity *= 1 + mult * net
+        if equity <= 0:
+            return 0.0, 100.0, max_mult, max_streak, True
+        peak = max(peak, equity)
+        max_dd = max(max_dd, (peak - equity) / peak * 100)
+        if net > 0:
+            mult, streak = 1.0, 0
+        else:
+            streak += 1
+            max_streak = max(max_streak, streak)
+            mult *= 1 + step
+            if MAX_MULT:
+                mult = min(mult, MAX_MULT)
+        max_mult = max(max_mult, mult)
+    return equity, max_dd, max_mult, max_streak, False
+
+
 def day(ms):
     return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
 
@@ -136,7 +162,7 @@ if not prices:
 exists = {d["symbol"] for d in prices}
 
 now_ms = int(time.time() * 1000)
-rows, all_trades, skipped = [], [], []
+rows, all_trades, skipped, sim_rows = [], [], [], []
 
 for sym in SYMBOLS:
     if sym not in exists:
@@ -157,6 +183,7 @@ for sym in SYMBOLS:
     c = [float(x[4]) for x in candles]
     trades = backtest(t, o, h, l, c)
     all_trades.extend(trades)
+    sim_rows.append((sym, sizing_sim(trades, 0), sizing_sim(trades, STEP)))
     years = (n - WARMUP) / 8760
     bh = (c[-1] / c[WARMUP] - 1) * 100
     rows.append((sym, years, stats(trades), bh))
@@ -184,6 +211,13 @@ if s:
     print(f"\nALL COINS: {n} trades, win rate {win:.1f}%, average {avg:+.2f} R per trade, total {total:+.1f} R, profit factor {pf:.2f}")
     print(f"Exits: {reasons['stop']} stop, {reasons['target']} target, {reasons['open']} still open at the end")
     print(f"Average trade length: {avg_bars:.0f} hours")
+
+print(f"\nPOSITION SIZING TEST: size x{1 + STEP:.1f} after each loss, back to 1x after a win")
+print(f"Each coin has its own account starting at {START_EQUITY:.0f}. 'flat' = always 1x of equity.\n")
+print(f"{'pair':<11}{'flat end':>10}{'flat DD':>9}{'scaled end':>12}{'scaled DD':>11}{'max size':>10}{'max loss streak':>17}")
+for sym, f, s2 in sim_rows:
+    note = "  WIPED OUT" if s2[4] else ""
+    print(f"{sym:<11}{f[0]:>10.1f}{f[1]:>8.1f}%{s2[0]:>12.1f}{s2[1]:>10.1f}%{s2[2]:>9.1f}x{s2[3]:>17}{note}")
 
 if skipped:
     print("\nNot included:")
