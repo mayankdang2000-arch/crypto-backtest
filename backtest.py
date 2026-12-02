@@ -9,19 +9,16 @@ ENDPOINTS = [
 ]
 SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"]
 
-FAST, SLOW = 5, 800
+FAST, SLOW = 5, 50
 ATR_LEN = 14
-STOP_ATR = 2           # initial stop distance
-TARGET_ATR = 20        # profit target distance
-BE_ATR = 5             # once price moves this far in profit, stop moves to the entry price
+STOP_ATR = 3           # stop distance from the fill price
 FEE = 0.001            # 0.1% per side
-WARMUP = 3000          # candles used only to prepare the 800 EMA
-HOUR = 3600 * 1000
+WARMUP = 200           # daily candles used only to prepare the EMAs
+DAY_MS = 24 * 3600 * 1000
 
 STEP = 0.20            # size increase after each loss
 START_EQUITY = 100.0
 MAX_MULT = None        # set e.g. to 3 to cap the size at 3x
-BE_IS_LOSS = False     # False: a break-even exit leaves the size unchanged; True: it counts as a loss
 
 
 def get_json(path):
@@ -46,7 +43,7 @@ def get_json(path):
 def fetch_all(sym, now_ms):
     out, start = [], 0
     while True:
-        batch = get_json(f"/api/v3/klines?symbol={sym}&interval=1h&limit=1000&startTime={start}")
+        batch = get_json(f"/api/v3/klines?symbol={sym}&interval=1d&limit=1000&startTime={start}")
         if batch is None:
             return None
         if not batch:
@@ -54,7 +51,7 @@ def fetch_all(sym, now_ms):
         out.extend(batch)
         if len(batch) < 1000:
             break
-        start = batch[-1][0] + HOUR
+        start = batch[-1][0] + DAY_MS
         time.sleep(0.1)
     return [c for c in out if c[6] < now_ms]    # closed candles only
 
@@ -81,62 +78,62 @@ def atr_rma(h, l, c, length):
     return out
 
 
-def run_trade(side, i, t, o, h, l, c, atr):
-    """Signal on candle i, trade opens at the open of candle i+1."""
+def cross_up(e5, e50, i):
+    return e5[i - 1] <= e50[i - 1] and e5[i] > e50[i]
+
+
+def cross_down(e5, e50, i):
+    return e5[i - 1] >= e50[i - 1] and e5[i] < e50[i]
+
+
+def run_trade(side, i, t, o, h, l, c, atr, e5, e50):
+    """Signal on candle i. The trade opens at the open of candle i+1."""
     n = len(c)
     d = 1 if side == "long" else -1           # +1 long, -1 short
     entry = o[i + 1]
-    a = atr[i]                                # ATR from the signal candle, fixed for the trade
+    a = atr[i]                                # ATR of the signal candle, fixed for the trade
     stop = entry - d * STOP_ATR * a
-    target = entry + d * TARGET_ATR * a
-    trigger = entry + d * BE_ATR * a
-    be = False
-    ex, reason = None, None
+    ex, reason, jx, resume = None, None, None, n
     j = i + 1
     while j < n:
-        worst = l[j] if d == 1 else h[j]      # most adverse price of the candle
-        best = h[j] if d == 1 else l[j]       # most favourable price of the candle
-        # 1) stop first (also if the same candle touches the target)
+        worst = l[j] if d == 1 else h[j]
+        # 1) stop loss (checked first)
         if d * (o[j] - stop) <= 0:
-            ex, reason = o[j], ("breakeven" if be else "stop"); break
+            ex, reason, jx, resume = o[j], "stop", j, j; break
         if d * (worst - stop) <= 0:
-            ex, reason = stop, ("breakeven" if be else "stop"); break
-        # 2) target
-        if d * (o[j] - target) >= 0:
-            ex, reason = o[j], "target"; break
-        if d * (best - target) >= 0:
-            ex, reason = target, "target"; break
-        # 3) 5 ATR reached: stop moves to the entry price from the next candle on
-        if not be and d * (best - trigger) >= 0:
-            be = True
-            stop = entry
+            ex, reason, jx, resume = stop, "stop", j, j; break
+        # 2) opposite crossover at the close of j -> exit at the open of j+1
+        if j + 1 < n:
+            opp = cross_down(e5, e50, j) if d == 1 else cross_up(e5, e50, j)
+            if opp:
+                ex, reason, jx, resume = o[j + 1], "crossover", j + 1, j; break
         j += 1
     if ex is None:
-        j, ex, reason = n - 1, c[n - 1], "open"
+        ex, reason, jx, resume = c[n - 1], "open", n - 1, n
     cost = FEE * (entry + ex)
     net = (d * (ex - entry) - cost) / entry                 # return on the position
     r = (d * (ex - entry) - cost) / (STOP_ATR * a)          # result in units of the initial stop
-    return (t[i + 1], t[j], j - i, reason, net * 100, r, side), j
+    return (t[i + 1], t[jx], jx - (i + 1), reason, net * 100, r, side), resume
 
 
 def backtest(t, o, h, l, c):
     n = len(c)
-    e5, e8 = ema(c, FAST), ema(c, SLOW)
+    e5, e50 = ema(c, FAST), ema(c, SLOW)
     atr = atr_rma(h, l, c, ATR_LEN)
     trades = []
     i = WARMUP
     while i < n - 1:
         side = None
-        if e5[i - 1] <= e8[i - 1] and e5[i] > e8[i]:
+        if cross_up(e5, e50, i):
             side = "long"
-        elif e5[i - 1] >= e8[i - 1] and e5[i] < e8[i]:
+        elif cross_down(e5, e50, i):
             side = "short"
         if side is None:
             i += 1
             continue
-        trade, j = run_trade(side, i, t, o, h, l, c, atr)
+        trade, resume = run_trade(side, i, t, o, h, l, c, atr, e5, e50)
         trades.append(trade)
-        i = j                                 # signals during an open trade are ignored
+        i = resume          # after a crossover exit, the same cross opens the opposite trade
     return trades
 
 
@@ -169,8 +166,6 @@ def sizing_sim(trades, step):
         max_dd = max(max_dd, (peak - equity) / peak * 100)
         if net > 0:
             mult, streak = 1.0, 0
-        elif tr[3] == "breakeven" and not BE_IS_LOSS:
-            pass                           # break-even exit: size stays the same
         else:
             streak += 1
             max_streak = max(max_streak, streak)
@@ -207,8 +202,8 @@ for sym in SYMBOLS:
         skipped.append(f"{sym}: could not fetch candles (try again)")
         continue
     n = len(candles)
-    if n <= WARMUP + 100:
-        skipped.append(f"{sym}: NOT ENOUGH HISTORY ({n} hourly candles, needs more than {WARMUP + 100})")
+    if n <= WARMUP + 50:
+        skipped.append(f"{sym}: NOT ENOUGH HISTORY ({n} daily candles, needs more than {WARMUP + 50})")
         continue
     t = [x[0] for x in candles]
     o = [float(x[1]) for x in candles]
@@ -218,16 +213,16 @@ for sym in SYMBOLS:
     trades = backtest(t, o, h, l, c)
     all_trades.extend(trades)
     sim_rows.append((sym, sizing_sim(trades, 0), sizing_sim(trades, STEP)))
-    years = (n - WARMUP) / 8760
+    years = (n - WARMUP) / 365
     bh = (c[-1] / c[WARMUP] - 1) * 100
     rows.append((sym, years, stats(trades), bh))
-    print(f"{sym}: {n} candles from {day(t[0])}, {len(trades)} trades", flush=True)
+    print(f"{sym}: {n} daily candles from {day(t[0])}, {len(trades)} trades", flush=True)
 
 rows.sort(key=lambda r: r[2][3] if r[2] else -999, reverse=True)
 
-print(f"\nBACKTEST: long and short, {FAST} EMA crosses {SLOW} EMA, 1h candles")
-print(f"Stop {STOP_ATR} x ATR{ATR_LEN}, target {TARGET_ATR} x ATR{ATR_LEN}, stop moves to entry after {BE_ATR} x ATR profit, fee {FEE*100:.1f}% per side")
-print("R = the initial stop distance of each trade. A target hit is about +10R before fees.\n")
+print(f"\nBACKTEST: long and short, {FAST} EMA crosses {SLOW} EMA, daily candles")
+print(f"Stop {STOP_ATR} x ATR{ATR_LEN} from the fill price, exit on the opposite crossover (which also opens the opposite trade), fee {FEE*100:.1f}% per side")
+print("R = the initial stop distance of each trade.\n")
 print(f"{'pair':<11}{'years':>6}{'trades':>8}{'win %':>8}{'avg R':>8}{'total R':>9}{'PF':>7}{'maxDD R':>9}{'buy&hold':>10}")
 for sym, years, s, bh in rows:
     if s is None:
@@ -242,8 +237,8 @@ if s:
     reasons = Counter(x[3] for x in all_trades)
     avg_bars = sum(x[2] for x in all_trades) / n
     print(f"\nALL COINS: {n} trades, win rate {win:.1f}%, average {avg:+.2f} R per trade, total {total:+.1f} R, profit factor {pf_text(pf)}")
-    print(f"Exits: {reasons['stop']} stop, {reasons['breakeven']} break-even, {reasons['target']} target, {reasons['open']} still open at the end")
-    print(f"Average trade length: {avg_bars:.0f} hours")
+    print(f"Exits: {reasons['stop']} stop, {reasons['crossover']} crossover, {reasons['open']} still open at the end")
+    print(f"Average trade length: {avg_bars:.0f} days")
     print("\nBY DIRECTION (all coins):")
     for sd in ("long", "short"):
         sub = [x for x in all_trades if x[6] == sd]
@@ -251,6 +246,11 @@ if s:
         if ss:
             n2, w2, a2, t2, p2, d2 = ss
             print(f"  {sd:<6}{n2:>5} trades, win {w2:.1f}%, avg {a2:+.2f} R, total {t2:+.1f} R, PF {pf_text(p2)}, maxDD {d2:.1f} R")
+    print("\nBY EXIT TYPE (all coins):")
+    for rs in ("stop", "crossover", "open"):
+        sub = [x for x in all_trades if x[3] == rs]
+        if sub:
+            print(f"  {rs:<10}{len(sub):>5} trades, avg {sum(x[5] for x in sub) / len(sub):+.2f} R")
 
 print(f"\nPOSITION SIZING TEST: size x{1 + STEP:.1f} after each loss, back to 1x after a win")
 print(f"Each coin has its own account starting at {START_EQUITY:.0f}. 'flat' = always 1x of equity.\n")
