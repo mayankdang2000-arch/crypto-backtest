@@ -1,5 +1,4 @@
-import json, sys, time, urllib.request, urllib.error
-from collections import Counter
+import json, math, sys, time, urllib.request, urllib.error
 from datetime import datetime, timezone
 
 ENDPOINTS = [
@@ -9,16 +8,15 @@ ENDPOINTS = [
 ]
 SYMBOLS = ["BTCUSDT", "ETHUSDT", "XRPUSDT", "SOLUSDT", "ZECUSDT", "HYPEUSDT", "TRXUSDT", "BNBUSDT", "WBTCUSDT", "PAXGUSDT", "ADAUSDT", "SUIUSDT", "AVAXUSDT", "NEARUSDT", "UNIUSDT", "DOGEUSDT", "LTCUSDT", "PEPEUSDT", "LINKUSDT", "DOTUSDT", "BCHUSDT", "HBARUSDT", "XLMUSDT", "AAVEUSDT", "ICPUSDT", "SHIBUSDT", "INJUSDT", "NEXOUSDT", "WLDUSDT", "FETUSDT", "FILUSDT", "STXUSDT"]
 
-FAST, SLOW = 5, 50
+FAST, SLOW = 5, 200
 ATR_LEN = 14
-STOP_ATR = 3           # stop distance from the fill price
-FEE = 0.001            # 0.1% per side
-WARMUP = 200           # daily candles used only to prepare the EMAs
+TP_ATR = 2             # take profit distance from the fill price
+SL_ATR = 2             # stop loss distance from the fill price
+FEE = 0.001            # 0.1% per side, used only for the break-even column
+WARMUP = 400           # daily candles used only to prepare the 200 EMA
 DAY_MS = 24 * 3600 * 1000
 
-STEP = 0.20            # size increase after each loss
-START_EQUITY = 100.0
-MAX_MULT = None        # set e.g. to 3 to cap the size at 3x
+amb = {"both": 0, "unresolved": 0}
 
 
 def get_json(path):
@@ -78,110 +76,107 @@ def atr_rma(h, l, c, length):
     return out
 
 
-def cross_up(e5, e50, i):
-    return e5[i - 1] <= e50[i - 1] and e5[i] > e50[i]
+def cross_up(a, b, i):
+    return a[i - 1] <= b[i - 1] and a[i] > b[i]
 
 
-def cross_down(e5, e50, i):
-    return e5[i - 1] >= e50[i - 1] and e5[i] < e50[i]
+def cross_down(a, b, i):
+    return a[i - 1] >= b[i - 1] and a[i] < b[i]
 
 
-def run_trade(side, i, t, o, h, l, c, atr, e5, e50):
-    """Signal on candle i. The trade opens at the open of candle i+1."""
+def first_hit_intraday(sym, day_start, d, target, stop):
+    """One daily candle touched both levels: use the hourly candles of that day to see which came first."""
+    raw = get_json(f"/api/v3/klines?symbol={sym}&interval=1h&limit=24&startTime={day_start}")
+    if not raw:
+        return None
+    for k in raw:
+        hh, hl = float(k[2]), float(k[3])
+        worst = hl if d == 1 else hh
+        best = hh if d == 1 else hl
+        stop_hit = d * (worst - stop) <= 0
+        tp_hit = d * (best - target) >= 0
+        if stop_hit and tp_hit:
+            return None                      # even one hour touched both: unclear
+        if stop_hit:
+            return "loss"
+        if tp_hit:
+            return "win"
+    return None
+
+
+def backtest(sym, t, o, h, l, c):
     n = len(c)
-    d = 1 if side == "long" else -1           # +1 long, -1 short
-    entry = o[i + 1]
-    a = atr[i]                                # ATR of the signal candle, fixed for the trade
-    stop = entry - d * STOP_ATR * a
-    ex, reason, jx, resume = None, None, None, n
-    j = i + 1
-    while j < n:
-        worst = l[j] if d == 1 else h[j]
-        # 1) stop loss (checked first)
-        if d * (o[j] - stop) <= 0:
-            ex, reason, jx, resume = o[j], "stop", j, j; break
-        if d * (worst - stop) <= 0:
-            ex, reason, jx, resume = stop, "stop", j, j; break
-        # 2) opposite crossover at the close of j -> exit at the open of j+1
-        if j + 1 < n:
-            opp = cross_down(e5, e50, j) if d == 1 else cross_up(e5, e50, j)
-            if opp:
-                ex, reason, jx, resume = o[j + 1], "crossover", j + 1, j; break
-        j += 1
-    if ex is None:
-        ex, reason, jx, resume = c[n - 1], "open", n - 1, n
-    cost = FEE * (entry + ex)
-    net = (d * (ex - entry) - cost) / entry                 # return on the position
-    r = (d * (ex - entry) - cost) / (STOP_ATR * a)          # result in units of the initial stop
-    return (t[i + 1], t[jx], jx - (i + 1), reason, net * 100, r, side), resume
-
-
-def backtest(t, o, h, l, c):
-    n = len(c)
-    e5, e50 = ema(c, FAST), ema(c, SLOW)
+    e_fast, e_slow = ema(c, FAST), ema(c, SLOW)
     atr = atr_rma(h, l, c, ATR_LEN)
-    trades = []
+    trades = []                              # (side, outcome, break-even accuracy)
     i = WARMUP
     while i < n - 1:
         side = None
-        if cross_up(e5, e50, i):
+        if cross_up(e_fast, e_slow, i):
             side = "long"
-        elif cross_down(e5, e50, i):
+        elif cross_down(e_fast, e_slow, i):
             side = "short"
         if side is None:
             i += 1
             continue
-        trade, resume = run_trade(side, i, t, o, h, l, c, atr, e5, e50)
-        trades.append(trade)
-        i = resume          # after a crossover exit, the same cross opens the opposite trade
+        d = 1 if side == "long" else -1
+        entry = o[i + 1]                     # fill price: next day's open
+        a = atr[i]                           # ATR of the signal candle, fixed for the trade
+        stop = entry - d * SL_ATR * a
+        target = entry + d * TP_ATR * a
+        outcome, resume = None, n
+        j = i + 1
+        while j < n:
+            worst = l[j] if d == 1 else h[j]
+            best = h[j] if d == 1 else l[j]
+            stop_hit = d * (worst - stop) <= 0
+            tp_hit = d * (best - target) >= 0
+            if stop_hit and tp_hit:
+                amb["both"] += 1
+                outcome = first_hit_intraday(sym, t[j], d, target, stop)
+                if outcome is None:
+                    amb["unresolved"] += 1
+                    outcome = "loss"         # cautious choice when the order cannot be told
+                resume = j
+                break
+            if stop_hit:
+                outcome, resume = "loss", j
+                break
+            if tp_hit:
+                outcome, resume = "win", j
+                break
+            if j + 1 < n:                    # opposite crossover at the close of day j
+                opp = cross_down(e_fast, e_slow, j) if d == 1 else cross_up(e_fast, e_slow, j)
+                if opp:
+                    outcome, resume = "reversal", j
+                    break
+            j += 1
+        if outcome is None:
+            outcome = "open"                 # data ended before anything happened
+        p_be = 0.5 + FEE * entry / (TP_ATR * a)
+        trades.append((side, outcome, p_be))
+        i = resume                           # after a reversal, that same cross starts the next trade
     return trades
 
 
-def stats(trades):
-    n = len(trades)
-    if n == 0:
-        return None
-    wins = sum(1 for x in trades if x[5] > 0)
-    gw = sum(x[5] for x in trades if x[5] > 0)
-    gl = -sum(x[5] for x in trades if x[5] <= 0)
-    total = sum(x[5] for x in trades)
-    cum = peak = dd = 0
-    for x in trades:
-        cum += x[5]
-        peak = max(peak, cum)
-        dd = max(dd, peak - cum)
-    pf = gw / gl if gl > 0 else float("inf")
-    return n, wins / n * 100, total / n, total, pf, dd
+def summarize(trades):
+    w = sum(1 for x in trades if x[1] == "win")
+    lo = sum(1 for x in trades if x[1] == "loss")
+    rv = sum(1 for x in trades if x[1] == "reversal")
+    op = sum(1 for x in trades if x[1] == "open")
+    dec = w + lo
+    acc = w / dec * 100 if dec else None
+    se = math.sqrt(acc / 100 * (1 - acc / 100) / dec) * 100 if dec else None
+    be = sum(x[2] for x in trades if x[1] in ("win", "loss")) / dec * 100 if dec else None
+    return {"n": len(trades), "w": w, "l": lo, "r": rv, "o": op, "acc": acc, "se": se, "be": be}
 
 
-def sizing_sim(trades, step):
-    equity, mult = START_EQUITY, 1.0
-    peak, max_dd, max_mult, streak, max_streak = equity, 0.0, 1.0, 0, 0
-    for tr in trades:
-        net = tr[4] / 100                  # return on the position, after fees
-        equity *= 1 + mult * net
-        if equity <= 0:
-            return 0.0, 100.0, max_mult, max_streak, True
-        peak = max(peak, equity)
-        max_dd = max(max_dd, (peak - equity) / peak * 100)
-        if net > 0:
-            mult, streak = 1.0, 0
-        else:
-            streak += 1
-            max_streak = max(max_streak, streak)
-            mult *= 1 + step
-            if MAX_MULT:
-                mult = min(mult, MAX_MULT)
-        max_mult = max(max_mult, mult)
-    return equity, max_dd, max_mult, max_streak, False
+def p(x, suffix="%", dec=1):
+    return "n/a" if x is None else f"{x:.{dec}f}{suffix}"
 
 
 def day(ms):
     return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
-
-
-def pf_text(pf):
-    return "inf" if pf == float("inf") else f"{pf:.2f}"
 
 
 prices = get_json("/api/v3/ticker/price")
@@ -191,7 +186,7 @@ if not prices:
 exists = {d["symbol"] for d in prices}
 
 now_ms = int(time.time() * 1000)
-rows, all_trades, skipped, sim_rows = [], [], [], []
+rows, all_trades, skipped = [], [], []
 
 for sym in SYMBOLS:
     if sym not in exists:
@@ -202,62 +197,47 @@ for sym in SYMBOLS:
         skipped.append(f"{sym}: could not fetch candles (try again)")
         continue
     n = len(candles)
-    if n <= WARMUP + 50:
-        skipped.append(f"{sym}: NOT ENOUGH HISTORY ({n} daily candles, needs more than {WARMUP + 50})")
+    if n <= WARMUP + 100:
+        skipped.append(f"{sym}: NOT ENOUGH HISTORY ({n} daily candles, needs more than {WARMUP + 100})")
         continue
     t = [x[0] for x in candles]
     o = [float(x[1]) for x in candles]
     h = [float(x[2]) for x in candles]
     l = [float(x[3]) for x in candles]
     c = [float(x[4]) for x in candles]
-    trades = backtest(t, o, h, l, c)
+    trades = backtest(sym, t, o, h, l, c)
     all_trades.extend(trades)
-    sim_rows.append((sym, sizing_sim(trades, 0), sizing_sim(trades, STEP)))
-    years = (n - WARMUP) / 365
-    bh = (c[-1] / c[WARMUP] - 1) * 100
-    rows.append((sym, years, stats(trades), bh))
-    print(f"{sym}: {n} daily candles from {day(t[0])}, {len(trades)} trades", flush=True)
+    rows.append((sym, (n - WARMUP) / 365, summarize(trades)))
+    print(f"{sym}: {n} daily candles from {day(t[0])}, {len(trades)} signals", flush=True)
 
-rows.sort(key=lambda r: r[2][3] if r[2] else -999, reverse=True)
+rows.sort(key=lambda r: (r[2]["acc"] is None, -(r[2]["acc"] or 0)))
 
-print(f"\nBACKTEST: long and short, {FAST} EMA crosses {SLOW} EMA, daily candles")
-print(f"Stop {STOP_ATR} x ATR{ATR_LEN} from the fill price, exit on the opposite crossover (which also opens the opposite trade), fee {FEE*100:.1f}% per side")
-print("R = the initial stop distance of each trade.\n")
-print(f"{'pair':<11}{'years':>6}{'trades':>8}{'win %':>8}{'avg R':>8}{'total R':>9}{'PF':>7}{'maxDD R':>9}{'buy&hold':>10}")
-for sym, years, s, bh in rows:
-    if s is None:
-        print(f"{sym:<11}{years:>6.1f}{0:>8}   no trades{'':>26}{bh:>+9.0f}%")
-        continue
-    n, win, avg, total, pf, dd = s
-    print(f"{sym:<11}{years:>6.1f}{n:>8}{win:>8.1f}{avg:>8.2f}{total:>9.1f}{pf_text(pf):>7}{dd:>9.1f}{bh:>+9.0f}%")
+print(f"\nACCURACY TEST: {FAST} EMA vs {SLOW} EMA crossover, daily candles, long and short")
+print(f"Take profit {TP_ATR} x ATR{ATR_LEN}, stop loss {SL_ATR} x ATR{ATR_LEN}, both from the fill price (next day's open)")
+print("accuracy = wins / (wins + losses). A reversal (opposite crossover first) is neither a win nor a loss.")
+print("break-even = accuracy needed to cover fees of {:.1f}% per side.\n".format(FEE * 100))
+print(f"{'pair':<11}{'years':>6}{'trades':>8}{'wins':>6}{'losses':>8}{'reversals':>10}{'accuracy':>10}{'+-SE':>8}{'break-even':>12}{'reversal %':>12}")
+for sym, years, s in rows:
+    fin = s["w"] + s["l"] + s["r"]
+    rev = s["r"] / fin * 100 if fin else None
+    print(f"{sym:<11}{years:>6.1f}{s['n']:>8}{s['w']:>6}{s['l']:>8}{s['r']:>10}{p(s['acc']):>10}{p(s['se']):>8}{p(s['be']):>12}{p(rev):>12}")
 
-s = stats(all_trades)
-if s:
-    n, win, avg, total, pf, _ = s
-    reasons = Counter(x[3] for x in all_trades)
-    avg_bars = sum(x[2] for x in all_trades) / n
-    print(f"\nALL COINS: {n} trades, win rate {win:.1f}%, average {avg:+.2f} R per trade, total {total:+.1f} R, profit factor {pf_text(pf)}")
-    print(f"Exits: {reasons['stop']} stop, {reasons['crossover']} crossover, {reasons['open']} still open at the end")
-    print(f"Average trade length: {avg_bars:.0f} days")
-    print("\nBY DIRECTION (all coins):")
-    for sd in ("long", "short"):
-        sub = [x for x in all_trades if x[6] == sd]
-        ss = stats(sub)
-        if ss:
-            n2, w2, a2, t2, p2, d2 = ss
-            print(f"  {sd:<6}{n2:>5} trades, win {w2:.1f}%, avg {a2:+.2f} R, total {t2:+.1f} R, PF {pf_text(p2)}, maxDD {d2:.1f} R")
-    print("\nBY EXIT TYPE (all coins):")
-    for rs in ("stop", "crossover", "open"):
-        sub = [x for x in all_trades if x[3] == rs]
-        if sub:
-            print(f"  {rs:<10}{len(sub):>5} trades, avg {sum(x[5] for x in sub) / len(sub):+.2f} R")
+def line(label, trades):
+    s = summarize(trades)
+    if s["acc"] is None:
+        return f"  {label}: no decided trades"
+    fin = s["w"] + s["l"] + s["r"]
+    z = (s["acc"] - 50) / s["se"] if s["se"] else 0
+    return (f"  {label:<10}{s['n']:>5} trades: {s['w']} wins, {s['l']} losses, {s['r']} reversals ({s['r'] / fin * 100:.0f}%), "
+            f"accuracy {s['acc']:.1f}% (+-{s['se']:.1f}), break-even {s['be']:.1f}%, {z:+.1f} standard errors from 50%")
 
-print(f"\nPOSITION SIZING TEST: size x{1 + STEP:.1f} after each loss, back to 1x after a win")
-print(f"Each coin has its own account starting at {START_EQUITY:.0f}. 'flat' = always 1x of equity.\n")
-print(f"{'pair':<11}{'flat end':>10}{'flat DD':>9}{'scaled end':>12}{'scaled DD':>11}{'max size':>10}{'max loss streak':>17}")
-for sym, f, s2 in sim_rows:
-    note = "  WIPED OUT" if s2[4] else ""
-    print(f"{sym:<11}{f[0]:>10.1f}{f[1]:>8.1f}%{s2[0]:>12.1f}{s2[1]:>10.1f}%{s2[2]:>9.1f}x{s2[3]:>17}{note}")
+print("\nALL COINS COMBINED:")
+print(line("all", all_trades))
+print(line("long", [x for x in all_trades if x[0] == "long"]))
+print(line("short", [x for x in all_trades if x[0] == "short"]))
+
+print(f"\nDaily candles that touched both levels: {amb['both']}, resolved with hourly data: {amb['both'] - amb['unresolved']}, "
+      f"unclear and counted as a loss: {amb['unresolved']}")
 
 if skipped:
     print("\nNot included:")
