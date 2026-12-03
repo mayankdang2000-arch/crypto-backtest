@@ -10,8 +10,8 @@ SYMBOLS = ["BTCUSDT", "ETHUSDT", "XRPUSDT", "SOLUSDT", "ZECUSDT", "HYPEUSDT", "T
 
 FAST, SLOW = 5, 200
 ATR_LEN = 14
-TP_ATR = 2             # take profit distance from the fill price
-SL_ATR = 2             # stop loss distance from the fill price
+TP_ATR = 4             # take profit distance from the fill price
+SL_ATR = 4             # stop loss distance from the fill price
 FEE = 0.001            # 0.1% per side, used only for the break-even column
 WARMUP = 400           # daily candles used only to prepare the 200 EMA
 DAY_MS = 24 * 3600 * 1000
