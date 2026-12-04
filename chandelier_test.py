@@ -8,14 +8,14 @@ ENDPOINTS = [
 ]
 SYMBOLS = ["BTCUSDT", "ETHUSDT", "XRPUSDT", "SOLUSDT", "ZECUSDT", "HYPEUSDT", "TRXUSDT", "BNBUSDT", "WBTCUSDT", "PAXGUSDT", "ADAUSDT", "SUIUSDT", "AVAXUSDT", "NEARUSDT", "UNIUSDT", "DOGEUSDT", "LTCUSDT", "PEPEUSDT", "LINKUSDT", "DOTUSDT", "BCHUSDT", "HBARUSDT", "XLMUSDT", "AAVEUSDT", "ICPUSDT", "SHIBUSDT", "INJUSDT", "NEXOUSDT", "WLDUSDT", "FETUSDT", "FILUSDT", "STXUSDT"]
 
-FAST, SLOW = 5, 200
+FAST, SLOW = 5, 21
 ATR_LEN = 14
 SL_ATR = 2             # initial stop distance (also 1R) and the fixed stop of the comparison strategy
 TP_ATR = 2             # fixed target of the comparison strategy
 TRAIL_ATR = 3          # chandelier distance from the highest high (lowest low for shorts)
 TRAIL_USES_CURRENT_ATR = True   # False: use the ATR of the signal candle for the whole trade
 FEE = 0.001            # 0.1% per side
-WARMUP = 400           # daily candles used only to prepare the 200 EMA
+WARMUP = 42           # daily candles used only to prepare the 21 EMA
 DAY_MS = 24 * 3600 * 1000
 
 amb = {"both": 0, "unresolved": 0}
