@@ -9,11 +9,11 @@ ENDPOINTS = [
 ]
 SYMBOLS = ["BTCUSDT", "ETHUSDT", "XRPUSDT", "SOLUSDT", "ZECUSDT", "HYPEUSDT", "TRXUSDT", "BNBUSDT", "WBTCUSDT", "PAXGUSDT", "ADAUSDT", "SUIUSDT", "AVAXUSDT", "NEARUSDT", "UNIUSDT", "DOGEUSDT", "LTCUSDT", "PEPEUSDT", "LINKUSDT", "DOTUSDT", "BCHUSDT", "HBARUSDT", "XLMUSDT", "AAVEUSDT", "ICPUSDT", "SHIBUSDT", "INJUSDT", "NEXOUSDT", "WLDUSDT", "FETUSDT", "FILUSDT", "STXUSDT"]
 
-FAST, SLOW = 5, 200
+FAST, SLOW = 5, 50
 ATR_LEN = 14
 SL_ATR = 2             # stop distance from the fill price (also 1R)
 FEE = 0.001            # 0.1% per side
-WARMUP = 400           # daily candles used only to prepare the 200 EMA
+WARMUP = 100           # daily candles used only to prepare the 50 EMA
 DAY_MS = 24 * 3600 * 1000
 
 DEFAULTS = {
